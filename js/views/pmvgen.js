@@ -54,6 +54,7 @@ const DEFAULTS = {
   cleanCuts: true, // a clip's start has no scene change in the first seconds (it would cut by itself)
   smartCrop: true, // crop follows what matters
   variety: true, // same clip not shortly after itself
+  inOrder: false, // the videos one after another (by name), each from its beginning to its end, spread over the song
   sequenced: false, // clips come from the part of their scene that matches how far the song is (start → start, end → end)
   matchCut: true, // pick the best-matching clip at each cut
   cut: "auto",
@@ -366,6 +367,7 @@ export function render(main) {
         <span class="kb-lab-t">Clip order <small>– which clip follows which</small></span>
         <div class="kb-pmvg-opts">
           ${sw("matchCut", "Match cuts", "At each cut, the clip that best matches the previous one in color, brightness and composition comes next")}
+          ${sw("inOrder", "Play the videos in order", "The clips move forward in time: the videos come one after another by name, each from its beginning to its end, spread over the whole song. With one video, the clips simply follow it. The other choices of clips and spots (best moments, match cuts, shape per layout …) don't count then. For a song of known length")}
           ${sw("sequenced", "Follow the scenes' timeline", "A clip comes from the part of its scene that matches how far the song is: the start of the song uses the beginnings of the scenes, the end of the song their endings (a song of known length only)")}
           ${sw("variety", "Variety", "The same clip doesn't come up again shortly after")}
           ${sw("reshuffleEach", "New clips for every song", "With several songs or Plex: when the next song starts, all clips are replaced by new ones (R does that any time)")}
@@ -744,7 +746,7 @@ export function render(main) {
       out: [S.intro && "Intro", S.outro && "Outro", S.record && (S.recWay === "render" ? "Rendered" : "Recording")].filter(Boolean).join(" · ") || "live only",
     };
     main.querySelectorAll("[data-tabsum]").forEach((s) => (s.textContent = tabSum[s.dataset.tabsum]));
-    const clipOpts = [S.bestSpots && "best moments", S.paceMatch && "clip speed follows the music", S.beatSync && "motion on the beat", S.cleanCuts && "clean cuts", S.smartCrop && "smart crop", S.matchCut && "match cuts", S.sequenced && "scene timeline", S.variety && "variety"].filter(Boolean);
+    const clipOpts = [S.bestSpots && "best moments", S.paceMatch && "clip speed follows the music", S.beatSync && "motion on the beat", S.cleanCuts && "clean cuts", S.smartCrop && "smart crop", S.matchCut && "match cuts", S.inOrder && "videos in order", S.sequenced && "scene timeline", S.variety && "variety"].filter(Boolean);
     const src = { scene: "Videos", image: "Images", both: "Videos + images" }[S.source];
     const where = S.folders.length ? `from ${S.folders.length === 1 ? "1 folder" : S.folders.length + " folders"}` : "from all folders";
     $("[data-sum]").innerHTML = [
@@ -2438,10 +2440,7 @@ class Generator {
     const found = lib.matching(this.S);
     // A new random order each round; videos and images alternate
     const lists = kinds.map((k) =>
-      shuffle(found.filter((it) => it.kind === k)).map((it) => {
-        const file = String(it.path || (it.file && it.file.name) || "").split(/[\\/]/).pop();
-        return { kind: it.kind, id: it.id, key: it.id, url: lib.urlOf(it), dur: it.dur || 0, item: it, name: file.replace(/\.[^.]+$/, "") || it.id, file: it.path || file };
-      })
+      shuffle(found.filter((it) => it.kind === k)).map((it) => this.sourceOf(it))
     );
     const mixed = [];
     for (let i = 0; lists.some((l) => i < l.length); i++) lists.forEach((l) => i < l.length && mixed.push(l[i]));
@@ -2450,7 +2449,45 @@ class Generator {
     this.srcIdx = 0;
   }
 
+  sourceOf(it) {
+    const file = String(it.path || (it.file && it.file.name) || "").split(/[\\/]/).pop();
+    return { kind: it.kind, id: it.id, key: it.id, url: lib.urlOf(it), dur: it.dur || 0, item: it, name: file.replace(/\.[^.]+$/, "") || it.id, file: it.path || file };
+  }
+
+  // "Play the videos in order": all videos laid end to end = the song from start to end. The next clip is the place that belongs
+  // to the moment it will come on screen (ord 0–1: the place on that line – takeMedia hands them out in this order;
+  // frac: how far into its video). → a source, or null (switched off, no known length, nothing playable)
+  nextInOrder() {
+    const song = this.song;
+    if (!this.S.inOrder || !song || !(song.duration > 0)) return null;
+    if (!this.line || this.line.song !== song) {
+      const path = (it) => String(it.path || (it.file && it.file.name) || "");
+      const items = lib.matching(this.S).sort((a, b) => path(a).localeCompare(path(b), undefined, { numeric: true, sensitivity: "base" }));
+      // every video gets as much of the song as it is long; not measured yet: like the others; an image: 4 s
+      const known = items.filter((it) => it.kind === "video" && it.dur > 0).map((it) => it.dur).sort((a, b) => a - b);
+      const usual = known.length ? known[Math.floor(known.length / 2)] : 60;
+      const size = items.map((it) => (it.kind === "image" ? 4 : it.dur > 0 ? it.dur : usual));
+      const total = size.reduce((a, b) => a + b, 0);
+      let at = 0;
+      this.line = { song, last: 0, step: Math.min(0.004, 0.8 / total), parts: items.map((it, i) => ({ it, from: at / total, to: (at += size[i]) / total })) };
+    }
+    const L = this.line;
+    const p = Math.min(0.9999, Math.max(0, this.now() + this.readyWait(this.prepKeys.length)) / song.duration);
+    // (never backwards – except when the song itself went back)
+    // Several at the same moment (split screen): each a little further, not the same picture twice – but never far ahead
+    const step = L.last - p < 0.03 ? L.step : 0;
+    const ord = p < L.last - 0.2 ? p : Math.min(0.9999, Math.max(p, L.any ? L.last + step : 0));
+    const ok = (x) => !x.it.bad && !(this.badKeys && this.badKeys.has(x.it.id));
+    const part = L.parts.find((x) => x.to > ord && ok(x)) || [...L.parts].reverse().find(ok);
+    if (!part) return null;
+    L.last = ord;
+    L.any = true;
+    return Object.assign(this.sourceOf(part.it), { ord, frac: Math.min(1, Math.max(0, (ord - part.from) / (part.to - part.from))) });
+  }
+
   async nextSource(st = 0, want = null, goal = null) {
+    const line = this.nextInOrder();
+    if (line) return line;
     // Several clips are prepared in parallel – fetch new ones only once
     for (let tries = 0; ; tries++) {
       while (this.srcIdx >= this.sources.length) {
@@ -2591,11 +2628,11 @@ class Generator {
 
   // About how long a clip prepared now waits until it comes on (seconds): the clips ready before it, each for
   // the time between cuts lately – at half the tempo twice as long (the clip has to fit the music *then*)
-  readyWait() {
+  readyWait(more = 0) {
     const cuts = this.log.filter((e) => e.type === "cut").slice(-9);
     const gap = cuts.length >= 3 ? (cuts[cuts.length - 1].t - cuts[0].t) / (cuts.length - 1) : this.song && this.song.bpm ? 120 / this.song.bpm : 1;
     // (several fields share the cuts: a field's clip is taken at every n-th cut, but any ready clip can go into any field)
-    return Math.min(20, Math.max(1.5, 0.5 + (this.ready.length + 1) * Math.max(0.2, gap)));
+    return Math.min(20, Math.max(1.5, 0.5 + (this.ready.length + more + 1) * Math.max(0.2, gap)));
   }
 
 
@@ -2673,8 +2710,9 @@ class Generator {
     // Clip speed follows the music: how fast the music will feel when this clip comes on – some time within the
     // stretch the ready clips cover (they are picked by speed, not in turn, so the ready ones should cover what is
     // coming: now as well as a drop in a few seconds). The video and the spot in it are picked for that
-    const goal = this.S.paceMatch ? this.paceAt(this.now() + 1 + Math.random() * this.readyWait()) : null;
+    let goal = this.S.paceMatch ? this.paceAt(this.now() + 1 + Math.random() * this.readyWait()) : null;
     const s = await this.nextSource(0, want, goal);
+    if (s.ord != null) goal = null; // (its place is given)
     this.prepKeys.push(s.key); // (variety: not the same clip again while it is being prepared)
     try {
       return await this.prepareFrom(s, goal);
@@ -2698,7 +2736,7 @@ class Generator {
         throw e;
       }
       measured(s.item, img.naturalWidth, img.naturalHeight, 0, this.S);
-      const m = { kind: "image", el: img, w: img.naturalWidth, h: img.naturalHeight, id: s.id, key: s.key, kb: Math.random() < 0.5 ? 1 : -1, name: s.name, file: s.file };
+      const m = { kind: "image", el: img, w: img.naturalWidth, h: img.naturalHeight, id: s.id, key: s.key, kb: Math.random() < 0.5 ? 1 : -1, name: s.name, file: s.file, ord: s.ord };
       m.sig = await analyzeAsync(img, m.w, m.h);
       if (this.S.smartCrop) m.focus = m.sig.focus;
       return m;
@@ -2754,8 +2792,10 @@ class Generator {
       const mapPick = mapCands && mapCands[0];
       // Pinned moments (Change the moment, key M): most of the time a clip of this video starts at one of them
       const pins = pinsOf(pinKey(s)).filter((x) => x > 0 && x < dur - 1.5);
-      const pinned = pins.length > 0 && Math.random() < 0.6;
-      if (pinned) {
+      const pinned = s.ord == null && pins.length > 0 && Math.random() < 0.6;
+      if (s.ord != null) {
+        start = head + s.frac * Math.max(0, dur - 1.5 - tailX(dur) - head); // (the videos in order: its place is given)
+      } else if (pinned) {
         start = pins[Math.floor(Math.random() * pins.length)];
       } else if (mapPick) {
         start = mapPick.x.t;
@@ -2861,7 +2901,7 @@ class Generator {
         await seek(start);
       }
       const m = { kind: "video", el: v, w: v.videoWidth, h: v.videoHeight, id: s.id, key: s.key, start, name: s.name, file: s.file,
-        motion: mo, tempo, pulse, turnAt, speed: spd, pinned };
+        motion: mo, tempo, pulse, turnAt, speed: spd, pinned, ord: s.ord };
       // Where the clip turns back to its start (see loop()): just before the video's end – else it would start over
       // at 0, in its intro (a spot near the end, a clip that stays on for long)
       if (dur - 0.4 > start + 0.5) m.endAt = dur - 0.4;
@@ -2903,8 +2943,10 @@ class Generator {
     let best = 0;
     let score = Infinity;
     let cand = this.ready.map((m, i) => i);
+    // The videos in order: the one that comes first
+    const line = this.S.inOrder ? cand.filter((i) => this.ready[i].ord != null).sort((a, b) => this.ready[a].ord - this.ready[b].ord) : [];
     // Shape per layout: only landscape / portrait clips in this layout (none ready → whatever there is)
-    const want = (this.S.layoutShape || {})[this.layout];
+    const want = line.length ? null : (this.S.layoutShape || {})[this.layout];
     if (want === "landscape" || want === "portrait") {
       const fit = cand.filter((i) => (want === "portrait" ? this.ready[i].h > this.ready[i].w : this.ready[i].w >= this.ready[i].h));
       if (fit.length) cand = fit;
@@ -2915,6 +2957,7 @@ class Generator {
     cand = cand.filter((i) => !seen.has(this.ready[i].key) && seen.add(this.ready[i].key));
     // (clip speed follows the music: all of them – the ones just prepared for a change of pace are the newest)
     if (!this.S.paceMatch) cand = cand.slice(0, this.S.matchCut ? 8 : 5);
+    if (line.length) cand = [line[0]];
     // Best moments: calm music gets the calmer clips, loud parts and drops the ones where the most is going on.
     // Ranked among the candidates; unknown (images) = in the middle
     const rank = new Map();

@@ -1,4 +1,4 @@
-# PMV Generator – web version (2.43.0)
+# PMV Generator – web version (2.44.0)
 
 Pick a song and a folder of clips – on every beat it cuts to the next one: split-screen layouts like real PMVs, effects on cuts, beats and drops, beat-synced speed ramps and clip audio. It runs live in the browser and can record the result as a video. It can also analyze an existing PMV and rebuild it with your own clips.
 
@@ -48,6 +48,8 @@ Everything runs locally in your browser – the author never receives, sees, sto
 The clips you add are kept only while the page is open – after a reload, add the folder again (your folder choice and all settings are remembered).
 
 Tip: three full-size portrait clips side by side = format **16:9** + layout 3-way + “Portrait only”.
+
+**Videos in order**: Clips → “Play the videos in order” plays the videos one after another by name, each from its beginning to its end, spread over the whole song – so a story moves forward instead of jumping around (songs of known length).
 
 ## Look and language
 
